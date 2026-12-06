@@ -45,7 +45,9 @@ function toast(msg, ms = 3500) {
 async function api(path, opts) {
   const r = await fetch(path, opts);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  if (!r.ok) throw new Error(j.code === 'NSMART_UNAVAILABLE'
+    ? (LANG === 'sr' ? 'NSmart trenutno ne pruža podatke. Položaji autobusa i dolasci nisu dostupni. Pokušajte kasnije.' : 'NSmart сейчас не предоставляет данные. Положение автобусов и время прибытия недоступны. Попробуйте позже.')
+    : j.error || `HTTP ${r.status}`);
   return j;
 }
 
@@ -695,7 +697,10 @@ async function showLine(v) {
       })));
       renderTimeline();
     } catch (e) {
-      if (tok === S.token) $('#lineSub').textContent = `${line.s.length} ${stopsWord(line.s.length)} · ${t('noNsmart')}`;
+      if (tok === S.token) {
+        veh = []; setBuses([]); renderTimeline();
+        $('#lineSub').textContent = `${t('noNsmart')} · ${e.message}`;
+      }
     }
   };
   load();

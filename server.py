@@ -54,8 +54,33 @@ def http_get(url, headers=None, timeout=30, data=None):
         return r.read()
 
 
+class NSmartUnavailable(Exception):
+    """The upstream refused requests; never interpret this as an empty timetable."""
+
+
+_ns_lock = threading.Lock()
+_ns_retry_at = 0.0
+_ns_last_request = 0.0
+
+
 def nsmart_get(path, timeout=30):
-    return http_get(NSMART + path, {"X-Api-Authentication": NSMART_KEY}, timeout)
+    global _ns_retry_at, _ns_last_request
+    # Serialize upstream requests, including concurrent visitors and planner workers.
+    with _ns_lock:
+        if time.time() < _ns_retry_at:
+            raise NSmartUnavailable("NSmart temporarily unavailable")
+        delay = 0.35 - (time.monotonic() - _ns_last_request)
+        if delay > 0:
+            time.sleep(delay)
+        _ns_last_request = time.monotonic()
+        try:
+            return http_get(NSMART + path, {"X-Api-Authentication": NSMART_KEY}, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 429):
+                _ns_retry_at = time.time() + 300
+                log("NSmart refused request:", e.code, "pausing upstream requests for 5 minutes")
+                raise NSmartUnavailable("NSmart temporarily unavailable") from e
+            raise
 
 
 def fnum(v):
@@ -95,6 +120,8 @@ class Network:
                     with open(NETWORK_RAW, "wb") as f:
                         f.write(raw)
                     return data
+            except NSmartUnavailable:
+                raise
             except Exception as e:  # noqa: BLE001
                 last = e
                 log("network download failed, retry", attempt + 1, e)
@@ -121,6 +148,10 @@ class Network:
                     if os.path.exists(NETWORK_RAW):  # офлайн-резерв: старый файл
                         with open(NETWORK_RAW, "rb") as f:
                             data = json.loads(f.read())
+                    elif os.path.exists(os.path.join(BASE, "network_backup.json")):
+                        with open(os.path.join(BASE, "network_backup.json"), "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        log("using bundled stop/line snapshot; not live vehicle data")
                     else:
                         raise
             self._build(data)
@@ -665,7 +696,10 @@ def line_vehicles(line_id):
             return None
 
     best = {}
-    for res in _pool.map(one, probes):
+    results = list(_pool.map(one, probes))
+    if not any(r is not None for r in results):
+        raise NSmartUnavailable("NSmart temporarily unavailable")
+    for res in results:
         if not res:
             continue
         for it in res["items"]:
@@ -837,6 +871,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"geo": [a, b], "street": False, "error": str(e)})
             if u.path == "/api/health":
                 return self.send_json({"ok": True, "walk_graph": WALK_GRAPH.ready})
+        except NSmartUnavailable:
+            return self.send_json({"error": "NSmart temporarily unavailable", "code": "NSMART_UNAVAILABLE"}, 503)
         except (KeyError, ValueError):
             return self.send_json({"error": "bad request"}, 400)
         except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
@@ -897,7 +933,7 @@ def main():
     print(" Keep this window open. Stop: Ctrl+C")
     print("=" * 60, flush=True)
     threading.Thread(target=lambda: NET.get(), daemon=True).start()  # прогрев
-    threading.Thread(target=sweeper, daemon=True).start()           # сбор реальных рейсов
+    # No automatic sweep of all stops: learn directions only from requested journeys.
     WALK_GRAPH.ensure(background=True)                               # граф улиц для пеших участков
     threading.Thread(target=lambda: news_for_lang("ru"), daemon=True).start()  # новости + перевод заранее
     try:
